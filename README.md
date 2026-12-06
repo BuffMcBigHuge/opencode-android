@@ -113,6 +113,35 @@ Workable, but adbd takes a new port each boot, so it needs reconnecting.
 
 ---
 
+## From another machine
+
+Both servers bind loopback by default, so nothing on your network can reach them.
+To drive the phone from your laptop's OpenChamber:
+
+```sh
+# on the phone
+ocphone lan on          # binds 0.0.0.0 and prints http://<phone-ip>:3000
+openchamber connect-url --port 3000 --server http://<phone-ip>:3000 --qr
+```
+
+Then on the laptop: **Settings → Remote Instances → Other OpenChamber servers →
+Import Link**, and paste the one-time link. When you're done, `ocphone lan off`.
+
+> Use *external* / Import Link. The *managed* SSH mode tries to install
+> OpenChamber on the remote host — which here means npm-installing over the
+> Android workaround in this repo. It will fight you.
+
+If you only want the agent and not OpenChamber's own tooling, point your desktop
+OpenChamber straight at the phone's OpenCode server instead:
+
+```sh
+OPENCODE_HOST=http://<phone-ip>:4096 OPENCODE_SKIP_START=true openchamber
+```
+
+Sessions then execute on the phone, but OpenChamber's tools (browser, preview,
+worktrees) are unavailable against a remote server — documented behaviour, not a
+bug.
+
 ## After a reboot
 
 | | |
@@ -138,6 +167,7 @@ ocphone logs [opencode|openchamber]
 ocphone sh '<cmd>' # run a command as uid 2000 (rish or adb)
 ocphone boot        # rewrite the boot hook, sync to $PREFIX/bin
 ocphone reconnect   # re-attach adb after a port change
+ocphone lan [on|off] # bind 0.0.0.0 (laptop access) or loopback only
 ocphone-doctor      # check everything, name every fix
 ```
 

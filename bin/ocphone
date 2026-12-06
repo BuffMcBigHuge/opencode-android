@@ -5,11 +5,12 @@
 #   ocphone start ; ocphone stop ; ocphone status ; ocphone logs
 #   ocphone sh '<cmd>'  # run a device command as uid 2000 (rish or adb)
 #   ocphone survive   # grant the agent shell access to the device
+#   ocphone lan [on|off]  # expose the server to your Wi-Fi (off = loopback only)
 #
 # The OpenChamber app connects to http://127.0.0.1:3000
 # OpenChamber talks to opencode at http://127.0.0.1:4096
 
-OCPHONE_VER=12
+OCPHONE_VER=13
 set -uo pipefail
 
 OC_PORT="${OC_PORT:-4096}"
@@ -49,6 +50,23 @@ load_env() {
   fi
   # shellcheck disable=SC1090
   . "$ENVF"
+  OCH_BIND="${OCH_BIND:-127.0.0.1}"
+}
+
+set_env() {
+  local k="$1" v="$2" tmp="$ENVF.tmp"
+  grep -v "^$k=" "$ENVF" > "$tmp" 2>/dev/null || :
+  printf '%s=%s\n' "$k" "$v" >> "$tmp"
+  mv "$tmp" "$ENVF"
+  chmod 600 "$ENVF"
+}
+
+lan_ip() {
+  local ip=""
+  ip="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')"
+  [ -z "$ip" ] && ip="$(ifconfig wlan0 2>/dev/null | awk '/inet /{print $2; exit}')"
+  [ -z "$ip" ] && ip="$(getprop dhcp.wlan0.ipaddress 2>/dev/null)"
+  printf '%s' "$ip"
 }
 
 # ---------------------------------------------------------- survive android
@@ -297,10 +315,15 @@ start_opencode() {
 
 start_openchamber() {
   if port_open "$OCH_PORT"; then ok "openchamber already listening on $OCH_PORT"; return; fi
-  info "starting openchamber on 127.0.0.1:$OCH_PORT"
+  local bind="${OCH_BIND:-127.0.0.1}"
+  info "starting openchamber on $bind:$OCH_PORT"
   local bin
   bin="$(command -v openchamber 2>/dev/null)"
   [ -n "$bin" ] || die "openchamber not found on PATH"
+
+  # --host only exists on newer builds; only pass it if the CLI advertises it.
+  local args=(--port "$OCH_PORT" --foreground)
+  [ "$bind" != "127.0.0.1" ] && args+=(--host "$bind")
 
   # Run it through node explicitly. The npm bin shim starts with
   # #!/usr/bin/env node, and Android has no /usr/bin/env; Termux normally
@@ -310,7 +333,7 @@ start_openchamber() {
   OPENCODE_SKIP_START=true \
   OPENCODE_PASSWORD="$OC_PASSWORD" \
   OPENCHAMBER_UI_PASSWORD="$UI_PASSWORD" \
-    nohup node "$bin" --port "$OCH_PORT" --foreground </dev/null >"$LOGS/openchamber.log" 2>&1 &
+    nohup node "$bin" "${args[@]}" </dev/null >"$LOGS/openchamber.log" 2>&1 &
   echo $! > "$CONF/openchamber.pid"
 
   if ! wait_port "$OCH_PORT" 300; then
@@ -322,8 +345,28 @@ start_openchamber() {
 }
 
 print_connect() {
-  printf '\n  address   http://127.0.0.1:%s\n  password  %s\n\n' "$OCH_PORT" "$UI_PASSWORD"
+  printf '\n  address   http://127.0.0.1:%s\n' "$OCH_PORT"
+  if [ "${OCH_BIND:-127.0.0.1}" != "127.0.0.1" ]; then
+    local ip
+    ip="$(lan_ip)"
+    [ -n "$ip" ] && printf '  lan       http://%s:%s\n' "$ip" "$OCH_PORT"
+    printf '  bound to %s — reachable by anything on this network that has the password\n' "$OCH_BIND"
+  fi
+  printf '  password  %s\n\n' "$UI_PASSWORD"
   printf '  Logs: %s\n\n' "$LOGS"
+}
+
+cmd_lan() {
+  need_termux; load_env
+  case "${1:-on}" in
+    on)  set_env OCH_BIND 0.0.0.0 && ok "openchamber will bind 0.0.0.0" ;;
+    off) set_env OCH_BIND 127.0.0.1 && ok "openchamber will bind loopback only" ;;
+    *)   die "usage: ocphone lan [on|off]" ;;
+  esac
+  load_env
+  info "restarting both servers"
+  cmd_stop >/dev/null 2>&1
+  cmd_start
 }
 
 cmd_start() {
@@ -387,16 +430,16 @@ usage() {
 }
 
 case "${1:-install}" in
-  install) install_self; cmd_install ;;
-  survive) cmd_survive ;;
-  adb)     install_self; cmd_survive ;;
+  install)   install_self; cmd_install ;;
+  start)     install_self; cmd_start ;;
+  stop)      cmd_stop ;;
+  status)    cmd_status ;;
+  logs)      cmd_logs "${2:-openchamber}" ;;
+  boot)      install_self; install_boot ;;
+  sh)        shift; cmd_sh "$@" ;;
+  lan)       install_self; cmd_lan "${2:-on}" ;;
+  survive)   install_self; cmd_survive ;;
+  adb)       install_self; cmd_survive ;;
   reconnect) adb_reconnect || warn "could not find the device over mDNS — run: ocphone survive" ;;
-  sh)      shift; cmd_sh "$@" ;;
-  boot)    install_self; install_boot ;;
-  start)   install_self; cmd_start ;;
-  stop)    cmd_stop ;;
-  status)  cmd_status ;;
-  logs)    cmd_logs "${2:-openchamber}" ;;
-  adb)     cmd_survive ;;
-  *)       usage; exit 1 ;;
+  *)         usage; exit 1 ;;
 esac
