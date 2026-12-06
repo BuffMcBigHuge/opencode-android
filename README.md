@@ -127,6 +127,11 @@ openchamber connect-url --port 3000 --server http://<phone-ip>:3000 --qr
 Then on the laptop: **Settings → Remote Instances → Other OpenChamber servers →
 Import Link**, and paste the one-time link. When you're done, `ocphone lan off`.
 
+> **Prefer the relay if you don't need LAN.** OpenChamber's end-to-end-encrypted
+> relay (`openchamber connect-url --port 3000 --relay --qr`) works from anywhere
+> with the server still bound to loopback — no `lan on`, no open port. That's the
+> better default on untrusted networks.
+
 > Use *external* / Import Link. The *managed* SSH mode tries to install
 > OpenChamber on the remote host — which here means npm-installing over the
 > Android workaround in this repo. It will fight you.
@@ -161,13 +166,14 @@ Install **Termux:Boot** from F-Droid and open it once, or nothing auto-starts.
 ```sh
 ocphone install     # one-time setup (idempotent)
 ocphone start       # start both servers; prints URL + password
+ocphone restart
 ocphone stop
 ocphone status
-ocphone logs [opencode|openchamber]
-ocphone sh '<cmd>' # run a command as uid 2000 (rish or adb)
+ocphone logs [opencode|openchamber|boot]
+ocphone sh '<cmd>'  # run a command as uid 2000 (rish or adb)
 ocphone boot        # rewrite the boot hook, sync to $PREFIX/bin
-ocphone reconnect   # re-attach adb after a port change
 ocphone lan [on|off] # bind 0.0.0.0 (laptop access) or loopback only
+ocphone update      # upgrade the scripts from this repo
 ocphone-doctor      # check everything, name every fix
 ```
 
@@ -182,6 +188,10 @@ This agent has a shell on a device holding your provider keys and your messages.
 - `~/.config/openchamber/relay-identity.json` *is* your server's identity on
   OpenChamber's relay. Never paste it into an issue or a shared backup.
 - The UI password is generated into `~/.config/ocphone/env` (mode 600).
+- The boot log lives at `~/.config/ocphone/logs/boot.log` (mode 600) and contains
+  **no credentials**. Earlier versions wrote it to `/sdcard`, which leaked the
+  password into shared storage — `ocphone-doctor` flags leftovers and tells you
+  to delete them.
 - uid 2000 can uninstall apps. Treat anything that reaches the shell channel as
   something that can brick a device you depend on.
 

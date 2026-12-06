@@ -13,7 +13,8 @@ ocphone-doctor
 ```
 
 …redacted of anything you consider private (paths, hostnames). If the problem is
-at boot, include `/sdcard/ocphone-boot.log`. If something was killed, include:
+at boot, include the output of `ocphone logs boot`. If something was killed,
+include:
 
 ```sh
 adb logcat -d | grep -iE 'lmkd|lowmemory|Killing' | tail -20

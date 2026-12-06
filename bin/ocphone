@@ -1,17 +1,18 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ocphone — run OpenCode + OpenChamber natively on an Android phone (Termux, no root, no proot)
 #   ocphone install   # one-time: survive-hooks, opencode, openchamber, boot hook
-#   ocphone boot      # rewrite the boot hook + sync this script to $PREFIX/bin
-#   ocphone start ; ocphone stop ; ocphone status ; ocphone logs
-#   ocphone sh '<cmd>'  # run a device command as uid 2000 (rish or adb)
+#   ocphone start     # start both; --quiet suppresses credentials (boot path)
+#   ocphone stop | restart | status | logs [name]
+#   ocphone sh '<cmd>'    # run a device command as uid 2000 (rish or adb)
 #   ocphone survive   # grant the agent shell access to the device
 #   ocphone lan [on|off]  # expose the server to your Wi-Fi (off = loopback only)
 #   ocphone update    # pull the latest script from the repo
+#   ocphone boot      # rewrite the boot hook + sync this script to $PREFIX/bin
 #
 # The OpenChamber app connects to http://127.0.0.1:3000
 # OpenChamber talks to opencode at http://127.0.0.1:4096
 
-OCPHONE_VER=14
+OCPHONE_VER=15
 set -uo pipefail
 
 OC_PORT="${OC_PORT:-4096}"
@@ -28,12 +29,16 @@ warn() { printf '\033[33m  !!\033[0m %s\n' "$*"; }
 err()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
-rand()      { LC_ALL=C tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32; }
+rand()      { od -An -tx1 -N16 /dev/urandom | tr -d ' \n'; }
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3>&- 3<&- ; }
 
 wait_port() {
-  local i=0 max="${2:-90}"
+  local i=0 max="${2:-90}" pid="${3:-}"
   until port_open "$1"; do
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      warn "pid $pid exited before binding port $1"
+      return 1
+    fi
     i=$((i + 1)); [ "$i" -gt "$max" ] && return 1
     sleep 1
   done
@@ -93,15 +98,26 @@ shell_run() {
 survive_settings() {
   info "keeping Termux alive in the background"
   command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
-  shell_run "settings put global settings_enable_monitor_phantom_procs false" >/dev/null 2>&1 \
-    && ok "phantom-process killer disabled" \
-    || warn "could not disable the phantom-process killer"
-  shell_run "cmd deviceidle whitelist +com.termux" >/dev/null 2>&1 && ok "battery whitelist ok"
-  shell_run "cmd appops set com.termux RUN_IN_BACKGROUND allow" >/dev/null 2>&1
-  shell_run "cmd appops set com.termux WAKE_LOCK allow" >/dev/null 2>&1
-  shell_run "cmd appops set com.termux SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow" >/dev/null 2>&1
-  shell_run "cmd appops set com.termux SYSTEM_EXEMPT_FROM_HIBERNATION allow" >/dev/null 2>&1
-  shell_run "am set-standby-bucket com.termux active" >/dev/null 2>&1
+
+  # One shell invocation, not seven. Each rish call is an app_process cold start
+  # and each would otherwise pay a second rish_ok probe on top of it.
+  local out
+  out="$(shell_run '
+    settings put global settings_enable_monitor_phantom_procs false
+    cmd deviceidle whitelist +com.termux
+    cmd appops set com.termux RUN_IN_BACKGROUND allow
+    cmd appops set com.termux WAKE_LOCK allow
+    cmd appops set com.termux SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow
+    cmd appops set com.termux SYSTEM_EXEMPT_FROM_HIBERNATION allow
+    am set-standby-bucket com.termux active
+    echo "PHANTOM=$(settings get global settings_enable_monitor_phantom_procs)"
+  ' 2>&1)" || { warn "shell channel failed — no exemptions applied"; return 1; }
+
+  case "$out" in
+    *PHANTOM=false*) ok "phantom-process killer off; battery/standby exemptions applied" ;;
+    *PHANTOM=*)      warn "exemptions applied but the phantom killer is still on" ;;
+    *)               warn "unexpected shell output — run ocphone-doctor" ;;
+  esac
 }
 
 adb_reconnect() {
@@ -156,11 +172,9 @@ cmd_survive() {
   adb connect "127.0.0.1:$cport" || { warn "connect failed"; return 1; }
   adb devices
 
-  info "pinning adbd to 5555 so you never hunt for the random port again"
-  adb tcpip 5555 >/dev/null 2>&1 || true
-  sleep 2
-  adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
-
+  # Deliberately no `adb tcpip`: it restarts adbd on 0.0.0.0:5555 in plaintext
+  # across every interface, which is the single most-scanned port on shared
+  # Wi-Fi. Wireless debugging's TLS transport is the only adb we use.
   survive_settings
   ok "adb live inside Termux — try: adb shell pm list packages | head"
 }
@@ -176,18 +190,19 @@ install_pkgs() {
   info "  a newer one, which is what produces 'cannot locate symbol SSL_set_quic...'"
   pkg upgrade -y -o Dpkg::Options::=--force-confold || warn "pkg upgrade reported problems"
 
-  local want="" p
-  for p in nodejs curl git tudo; do
+  local want=() p
+  for p in nodejs curl git tudo ripgrep; do
     case "$p" in
-      nodejs) node -v                >/dev/null 2>&1 || want="$want nodejs" ;;
-      curl)   curl --version         >/dev/null 2>&1 || want="$want curl" ;;
-      git)    command -v git         >/dev/null 2>&1 || want="$want git" ;;
-      tudo)   command -v tudo        >/dev/null 2>&1 || want="$want tudo" ;;
+      nodejs)  node -v          >/dev/null 2>&1 || want+=("$p") ;;
+      curl)    curl --version   >/dev/null 2>&1 || want+=("$p") ;;
+      git)     command -v git   >/dev/null 2>&1 || want+=("$p") ;;
+      tudo)    command -v tudo  >/dev/null 2>&1 || want+=("$p") ;;
+      ripgrep) command -v rg    >/dev/null 2>&1 || want+=("$p") ;;
     esac
   done
-  if [ -n "$want" ]; then
-    info "installing$want"
-    pkg install -y $want || die "pkg install failed"
+  if [ "${#want[@]}" -gt 0 ]; then
+    info "installing ${want[*]}"
+    pkg install -y "${want[@]}" || die "pkg install failed"
   fi
 
   curl --version >/dev/null 2>&1 || die "curl is still broken after the upgrade — run: pkg upgrade -y"
@@ -209,11 +224,14 @@ install_opencode() {
     return
   fi
   info "adding the bionic opencode apt repo (bd-loser/opencode-bionic)"
-  mkdir -p "$PREFIX/etc/apt/trusted.gpg.d" "$PREFIX/etc/apt/sources.list.d"
-  curl -fsSL https://bd-loser.github.io/opencode-bionic/opencode-bionic.gpg \
-    -o "$PREFIX/etc/apt/trusted.gpg.d/opencode-bionic.gpg" || die "could not fetch repo key"
-  printf 'deb [arch=aarch64] https://bd-loser.github.io/opencode-bionic stable main\n' \
-    > "$PREFIX/etc/apt/sources.list.d/opencode-bionic.list"
+  # Scoped with signed-by: a key dropped into trusted.gpg.d would be trusted to
+  # sign packages from every configured repo, including termux-main.
+  mkdir -p "$PREFIX/etc/apt/keyrings" "$PREFIX/etc/apt/sources.list.d"
+  curl -fsSL --connect-timeout 10 --max-time 60 \
+    https://bd-loser.github.io/opencode-bionic/opencode-bionic.gpg \
+    -o "$PREFIX/etc/apt/keyrings/opencode-bionic.gpg" || die "could not fetch repo key"
+  printf 'deb [arch=aarch64 signed-by=%s/etc/apt/keyrings/opencode-bionic.gpg] https://bd-loser.github.io/opencode-bionic stable main\n' \
+    "$PREFIX" > "$PREFIX/etc/apt/sources.list.d/opencode-bionic.list"
 
   pkg update -y >/dev/null 2>&1 || true
   pkg install -y opencode || die "opencode install failed"
@@ -229,7 +247,12 @@ install_openchamber() {
   info "installing @openchamber/web@$OCH_VER — node-pty and the speech models have no"
   info "  android-arm64 builds, so their postinstalls are skipped on purpose. Terminal and"
   info "  dictation stay broken; chat, git, files and diffs work because they load lazily."
-  npm install -g --ignore-scripts --force "@openchamber/web@$OCH_VER" 2>&1 | tail -5
+  if ! npm install -g --ignore-scripts --force "@openchamber/web@$OCH_VER" \
+        >"$LOGS/install-openchamber.log" 2>&1; then
+    tail -n 25 "$LOGS/install-openchamber.log"
+    die "npm install failed — full log: $LOGS/install-openchamber.log"
+  fi
+  tail -n 3 "$LOGS/install-openchamber.log"
   command -v openchamber >/dev/null 2>&1 || die "openchamber binary missing after install"
   ok "openchamber installed"
   fix_shebangs
@@ -265,7 +288,8 @@ fix_shebangs() {
 }
 
 install_boot() {
-  mkdir -p "$HOME/.termux/boot"
+  mkdir -p "$HOME/.termux/boot" "$HOME/.config/ocphone/logs"
+  chmod 700 "$HOME/.config/ocphone" "$HOME/.config/ocphone/logs" 2>/dev/null
   cat > "$HOME/.termux/boot/ocphone.sh" <<BOOT
 #!/data/data/com.termux/files/usr/bin/sh
 # written by ocphone v$OCPHONE_VER — runs at boot via Termux:Boot
@@ -275,9 +299,16 @@ export HOME=$HOME
 export PATH=/data/data/com.termux/files/usr/bin:\$PATH
 export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib
 export TMPDIR=/data/data/com.termux/files/usr/tmp
-LOG=/sdcard/ocphone-boot.log
-printf '=== boot %s ===\n' "\$(date)" >> \$LOG 2>&1
-/data/data/com.termux/files/usr/bin/termux-wake-lock >> \$LOG 2>&1
+
+# Log inside Termux's private sandbox (always writable, mode 600). An earlier
+# version logged to /sdcard, which both leaked the UI password into shared
+# storage and silently failed on installs without termux-setup-storage.
+LOG="\$HOME/.config/ocphone/logs/boot.log"
+mkdir -p "\$HOME/.config/ocphone/logs" 2>/dev/null
+chmod 700 "\$HOME/.config" "\$HOME/.config/ocphone" "\$HOME/.config/ocphone/logs" 2>/dev/null
+printf '=== boot %s ===\n' "\$(date)" >> "\$LOG" 2>&1
+/data/data/com.termux/files/usr/bin/termux-wake-lock >> "\$LOG" 2>&1
+
 OC=/data/data/com.termux/files/usr/bin/ocphone
 TUDO=/data/data/com.termux/files/usr/bin/tudo
 SETSID=/data/data/com.termux/files/usr/bin/setsid
@@ -286,16 +317,18 @@ SETSID=/data/data/com.termux/files/usr/bin/setsid
 # #!/usr/bin/env shebang dies with ENOENT without this.
 LAUNCH="\$OC"
 [ -x "\$TUDO" ] && LAUNCH="\$TUDO \$OC"
+# --quiet: never print credentials from the boot path.
 if [ -x "\$SETSID" ]; then
-  setsid sh -c "\$LAUNCH start" >> \$LOG 2>&1 < /dev/null &
+  setsid sh -c "\$LAUNCH start --quiet" >> "\$LOG" 2>&1 < /dev/null &
 else
-  sh -c "\$LAUNCH start" >> \$LOG 2>&1 < /dev/null &
+  sh -c "\$LAUNCH start --quiet" >> "\$LOG" 2>&1 < /dev/null &
 fi
-printf 'spawned pid %s\n' "\$!" >> \$LOG 2>&1
+printf 'spawned pid %s\n' "\$!" >> "\$LOG" 2>&1
 BOOT
   chmod +x "$HOME/.termux/boot/ocphone.sh"
   ok "boot hook written (~/.termux/boot/ocphone.sh)"
-  info "log: /sdcard/ocphone-boot.log"
+  info "boot log: ~/.config/ocphone/logs/boot.log (private, 600)"
+  info "set OCPHONE_MIRROR=1 to also write a redacted marker to /sdcard"
 }
 
 # ---------------------------------------------------------------- runtime
@@ -308,9 +341,12 @@ start_opencode() {
   printf '%s' "$help" | grep -q -- '--port'     && args+=(--port "$OC_PORT")
   printf '%s' "$help" | grep -q -- '--hostname' && args+=(--hostname 127.0.0.1)
 
-  OPENCODE_PASSWORD="$OC_PASSWORD" nohup opencode "${args[@]}" </dev/null >"$LOGS/opencode.log" 2>&1 &
-  echo $! > "$CONF/opencode.pid"
-  wait_port "$OC_PORT" 120 || { tail -n 20 "$LOGS/opencode.log"; die "opencode did not come up"; }
+  OPENCODE_PASSWORD="$OC_PASSWORD" \
+  OPENCODE_SERVER_PASSWORD="$OC_PASSWORD" \
+    nohup opencode "${args[@]}" </dev/null >"$LOGS/opencode.log" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$CONF/opencode.pid"
+  wait_port "$OC_PORT" 120 "$pid" || { tail -n 20 "$LOGS/opencode.log"; die "opencode did not come up"; }
   ok "opencode up"
 }
 
@@ -322,9 +358,9 @@ start_openchamber() {
   bin="$(command -v openchamber 2>/dev/null)"
   [ -n "$bin" ] || die "openchamber not found on PATH"
 
-  # --host only exists on newer builds; only pass it if the CLI advertises it.
-  local args=(--port "$OCH_PORT" --foreground)
-  [ "$bind" != "127.0.0.1" ] && args+=(--host "$bind")
+  # --host is passed explicitly rather than relying on the CLI default, so a
+  # stray OPENCHAMBER_HOST in the environment can't silently expose the UI.
+  local args=(--port "$OCH_PORT" --host "$bind" --foreground)
 
   # Run it through node explicitly. The npm bin shim starts with
   # #!/usr/bin/env node, and Android has no /usr/bin/env; Termux normally
@@ -335,9 +371,10 @@ start_openchamber() {
   OPENCODE_PASSWORD="$OC_PASSWORD" \
   OPENCHAMBER_UI_PASSWORD="$UI_PASSWORD" \
     nohup node "$bin" "${args[@]}" </dev/null >"$LOGS/openchamber.log" 2>&1 &
-  echo $! > "$CONF/openchamber.pid"
+  local pid=$!
+  echo "$pid" > "$CONF/openchamber.pid"
 
-  if ! wait_port "$OCH_PORT" 300; then
+  if ! wait_port "$OCH_PORT" 300 "$pid"; then
     warn "openchamber did not answer within 300s — it may still be starting"
     tail -n 20 "$LOGS/openchamber.log"
     return 1
@@ -389,23 +426,45 @@ cmd_lan() {
 }
 
 cmd_start() {
+  local quiet=""
+  [ "${1:-}" = "--quiet" ] && quiet=1
+
   need_termux; load_env
   command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
-  command -v tudo >/dev/null 2>&1 || pkg install -y tudo >/dev/null 2>&1 || warn "tudo install failed"
+
+  # Never install packages here: at boot there may be no network yet. This is
+  # install-time work; start only warns.
+  if ! command -v tudo >/dev/null 2>&1 && [ -z "$quiet" ]; then
+    warn "tudo missing (needed for shebang scripts) — run: pkg install tudo"
+  fi
+
   fix_shebangs
   start_opencode
   start_openchamber
-  print_connect
+
+  if [ -n "$quiet" ]; then
+    # Boot path: never print credentials. The hook's log is a file.
+    ok "servers up"
+  else
+    print_connect
+  fi
 }
 
 cmd_stop() {
-  local f pid
+  local f pid cmd
   for f in openchamber opencode; do
-    if [ -f "$CONF/$f.pid" ]; then
-      pid="$(cat "$CONF/$f.pid" 2>/dev/null)"
-      [ -n "$pid" ] && kill "$pid" 2>/dev/null && ok "stopped $f"
-      rm -f "$CONF/$f.pid"
+    [ -f "$CONF/$f.pid" ] || continue
+    pid="$(cat "$CONF/$f.pid" 2>/dev/null)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      # A stale pid file after an unclean reboot can point at an unrelated
+      # process that reused the number. Check before killing.
+      cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
+      case "$cmd" in
+        *node*|*opencode*|*openchamber*) kill "$pid" 2>/dev/null && ok "stopped $f" ;;
+        *) warn "pid $pid is not $f ('$cmd') — leaving it alone" ;;
+      esac
     fi
+    rm -f "$CONF/$f.pid"
   done
   command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
 }
@@ -414,7 +473,13 @@ cmd_status() {
   need_termux; load_env
   port_open "$OC_PORT"  && ok  "opencode    on $OC_PORT"  || err "opencode    down"
   port_open "$OCH_PORT" && ok  "openchamber on $OCH_PORT" || err "openchamber down"
-  adb_connected && ok "adb connected" || warn "adb not connected"
+  if rish_ok; then
+    ok "Shizuku shell available (uid 2000)"
+  elif adb_connected; then
+    ok "adb connected"
+  else
+    warn "no device shell — install rish (ocphone-rish) or pair adb (ocphone survive)"
+  fi
   printf '\n'; tail -n 3 "$LOGS/opencode.log" 2>/dev/null
   printf '\n'; tail -n 3 "$LOGS/openchamber.log" 2>/dev/null
 }
@@ -425,7 +490,12 @@ cmd_sh() {
   shell_run "$@"
 }
 
-cmd_logs() { exec tail -n 60 -f "$LOGS/${1:-openchamber}.log"; }
+cmd_logs() {
+  case "${1:-openchamber}" in
+    openchamber|opencode|boot) exec tail -n 60 -f "$LOGS/$1.log" ;;
+    *) die "usage: ocphone logs [openchamber|opencode|boot]" ;;
+  esac
+}
 
 # ---------------------------------------------------------------- main
 
@@ -445,12 +515,13 @@ cmd_install() {
 }
 
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-install}" in
   install)   install_self; cmd_install ;;
-  start)     install_self; cmd_start ;;
+  start)     install_self; cmd_start "${2:-}" ;;
+  restart)   install_self; cmd_stop; cmd_start ;;
   stop)      cmd_stop ;;
   status)    cmd_status ;;
   logs)      cmd_logs "${2:-openchamber}" ;;

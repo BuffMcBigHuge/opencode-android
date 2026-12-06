@@ -82,7 +82,7 @@ apt install -y --reinstall curl libcurl openssl   # if curl is still broken
 
 ## 3. Boot hook runs, but OpenChamber never starts
 
-**Symptom** — `/sdcard/ocphone-boot.log`:
+**Symptom** — `~/.config/ocphone/logs/boot.log`:
 
 ```
   ok opencode up
@@ -190,8 +190,12 @@ the same Wi-Fi discovers it instantly).
 
 ```sh
 adb connect 127.0.0.1:<port>       # port from the Wireless debugging screen
-adb tcpip 5555                     # pins it until the next reboot
 ```
+
+Do **not** use `adb tcpip 5555` to pin the port. It restarts adbd on
+`0.0.0.0:5555` in plaintext across every interface, which is the most-scanned
+port on shared Wi-Fi. Wireless debugging's TLS transport is the only adb worth
+using — and Shizuku avoids adb entirely.
 
 ---
 
@@ -200,14 +204,20 @@ adb tcpip 5555                     # pins it until the next reboot
 **Cause** — F-Droid builds are release builds. Consequence: you cannot read or
 write `/data/data/com.termux` from `adb shell`.
 
-**Workaround used throughout** — have the process log to `/sdcard`, which is
-readable from adb:
+**Workaround used during development** — log to `/sdcard`, which is readable from
+adb without `run-as`:
 
 ```sh
 LOG=/sdcard/ocphone-boot.log
 ```
 
-That one change is why failures became diagnosable at all.
+That is how these failures became diagnosable at all. It was also **wrong to
+ship**: `/sdcard` is shared storage, and the boot path printed the UI password
+into it on every boot. The final design logs to
+`~/.config/ocphone/logs/boot.log` (mode 600, no credentials), which you read with
+`ocphone logs boot` in Termux. The cost is that `adb shell` can no longer tail it
+— an acceptable trade for not publishing a live password to every app with
+storage access.
 
 ---
 
@@ -254,8 +264,8 @@ curl -s http://127.0.0.1:13000/health | jq '{status, openCodeReady}'
 # see the screen
 adb exec-out screencap -p > shot.png
 
-# read the boot log without touching Termux
-adb shell cat /sdcard/ocphone-boot.log
+# read the boot log (private now; run it in Termux)
+ocphone logs boot
 
 # find a device that moved to a new port
 adb mdns services | grep _adb-tls-connect

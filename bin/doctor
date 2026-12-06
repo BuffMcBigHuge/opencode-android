@@ -29,6 +29,11 @@ esac
 
 [ -n "${TERMUX_VERSION:-}" ] && ok "Termux $TERMUX_VERSION" || note "could not read TERMUX_VERSION"
 
+case "${TERMUX_APK_RELEASE:-}" in
+  GOOGLE_PLAY_STORE) bad "Play Store Termux — frozen and unsupported. Install the F-Droid build." ;;
+  F_DROID|GITHUB|*) : ;;
+esac
+
 sec "packages"
 if node -v >/dev/null 2>&1; then
   v="$(node -p 'process.versions.node' 2>/dev/null)"
@@ -42,13 +47,13 @@ else
 fi
 
 curl --version >/dev/null 2>&1 && ok "curl $(curl --version | head -1 | cut -d' ' -f2)" \
-  || bad "curl broken (classic partial upgrade) — run bin/repair-termux"
+  || bad "curl broken (classic partial upgrade) — run ocphone-repair"
 
 command -v git  >/dev/null 2>&1 && ok "git present"   || note "git missing (pkg install git)"
 command -v tudo >/dev/null 2>&1 && ok "tudo present"  || bad "tudo missing — boot hook cannot fix shebangs without it (pkg install tudo)"
 
 if command -v opencode >/dev/null 2>&1; then ok "opencode $(opencode --version 2>/dev/null | head -1)"
-else bad "opencode missing — see README step 2"; fi
+else bad "opencode missing — run: ocphone install"; fi
 
 if command -v openchamber >/dev/null 2>&1; then
   ok "openchamber present"
@@ -60,12 +65,13 @@ if command -v openchamber >/dev/null 2>&1; then
     *) note "could not read shim shebang" ;;
   esac
 else
-  bad "openchamber missing — see README step 3"
+  bad "openchamber missing — run: ocphone install"
 fi
 
 sec "services"
-port_open 4096 && ok "opencode listening on 4096"    || bad "opencode not listening on 4096 (ocphone start)"
-port_open 3000 && ok "openchamber listening on 3000" || bad "openchamber not listening on 3000 (ocphone start)"
+OCP="${OC_PORT:-4096}"; OHCP="${OCH_PORT:-3000}"
+port_open "$OCP"  && ok "opencode listening on $OCP"     || bad "opencode not listening on $OCP (ocphone start)"
+port_open "$OHCP" && ok "openchamber listening on $OHCP" || bad "openchamber not listening on $OHCP (ocphone start)"
 
 sec "device shell"
 if rish_ok; then
@@ -73,7 +79,7 @@ if rish_ok; then
 elif command -v rish >/dev/null 2>&1; then
   bad "rish installed but not returning uid 2000 — start Shizuku, then retry"
 else
-  note "rish not installed (bin/rish-setup) — falling back to adb"
+  note "rish not installed (ocphone-rish) — falling back to adb"
 fi
 
 if adb_ok; then ok "adb connected"; else note "adb not connected (fine if rish works)"; fi
@@ -93,6 +99,17 @@ grep -qs 'tudo' "$HOME/.termux/boot/ocphone.sh" 2>/dev/null \
   || note "hook does not use tudo — shebang scripts may fail at boot"
 
 if [ -f "$HOME/.config/ocphone/env" ]; then ok "credentials file present"; else note "no credentials yet (ocphone start creates them)"; fi
+
+if [ -f "$HOME/.config/ocphone/env" ]; then
+  mode="$(stat -c '%a' "$HOME/.config/ocphone/env" 2>/dev/null)"
+  [ "$mode" = "600" ] && ok "credentials file is mode 600" \
+    || bad "credentials file is mode ${mode:-?} — run: chmod 600 ~/.config/ocphone/env"
+fi
+
+if [ -f /sdcard/ocphone-boot.log ] && grep -q 'password' /sdcard/ocphone-boot.log 2>/dev/null; then
+  warn "/sdcard/ocphone-boot.log still contains a plaintext password from an older version"
+  warn "  delete it:  rm -f /sdcard/ocphone-boot.log   and consider rotating the password"
+fi
 
 sec "verdict"
 printf '  %d pass · %d warn · %d fail\n\n' "$pass" "$warn" "$fail"

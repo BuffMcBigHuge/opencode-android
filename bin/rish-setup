@@ -1,37 +1,104 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Install rish (Shizuku shell client) into Termux and prove it gets uid 2000.
-# Replaces the whole adb pairing/port dance with: rish -c "pm list packages -3"
+# ocphone-rish — install rish (the Shizuku shell client) into Termux.
+#
+# rish = a shell script + a dex that asks the running Shizuku service for a
+# uid-2000 shell. No adb pairing, no ports, no mDNS. Costs one tap in Shizuku
+# after a reboot.
+#
+# The two files ship inside the Shizuku APK. We pull them from *your* install
+# rather than redistributing them, so the client always matches your Shizuku
+# version.
 set -u
 
 ok()   { printf '\033[32m  ok\033[0m %s\n' "$*"; }
 info() { printf '\033[36m  ..\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m  !!\033[0m %s\n' "$*"; }
+die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
-for f in rish rish_shizuku.dex; do
-  [ -f "/sdcard/$f" ] || { warn "missing /sdcard/$f"; exit 1; }
-done
+[ -n "${PREFIX:-}" ] || die "run inside Termux"
 
-cp -f /sdcard/rish /sdcard/rish_shizuku.dex "$PREFIX/bin/" || { warn "copy failed"; exit 1; }
+PKG="moe.shizuku.privileged.api"
+CONF="$HOME/.config/ocphone"
+STAGE="$CONF/rish"
+mkdir -p "$STAGE" "$CONF/logs"
+
+find_pair() {
+  local d
+  for d in /sdcard /sdcard/Download /sdcard/Documents "$HOME" "$HOME/storage/downloads" "$HOME/storage/shared"; do
+    if [ -f "$d/rish" ] && [ -f "$d/rish_shizuku.dex" ]; then
+      STAGE="$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+extract_from_apk() {
+  command -v adb >/dev/null 2>&1 || return 1
+  adb devices 2>/dev/null | grep -qE '^\S+\s+device$' || return 1
+  command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || return 1
+
+  local apk
+  apk="$(adb shell pm path "$PKG" 2>/dev/null | head -1 | tr -d '\r' | sed 's/^package://')"
+  [ -n "$apk" ] || { warn "Shizuku is not installed"; return 1; }
+
+  info "pulling Shizuku APK"
+  adb pull "$apk" "$STAGE/shizuku.apk" >/dev/null 2>&1 || return 1
+  info "extracting rish + rish_shizuku.dex"
+  unzip -o -j "$STAGE/shizuku.apk" 'assets/rish' 'assets/rish_shizuku.dex' -d "$STAGE" >/dev/null 2>&1
+  rm -f "$STAGE/shizuku.apk"
+  [ -f "$STAGE/rish" ] && [ -f "$STAGE/rish_shizuku.dex" ]
+}
+
+if ! find_pair; then
+  info "no exported rish found — trying to extract it from the installed Shizuku APK"
+  if ! extract_from_apk; then
+    cat <<'EOF'
+
+  Could not find or extract rish. Do one of these, then re-run:
+
+    A) Let this script pull it (needs an adb connection):
+         adb devices            # must list a device
+         ocphone-rish
+
+    B) Export it from Shizuku:
+         Shizuku → menu → "Use Shizuku in terminal apps"
+         → Export  (writes rish + rish_shizuku.dex to Downloads)
+         ocphone-rish
+
+  If /sdcard is unreadable, run `termux-setup-storage` first.
+EOF
+    exit 1
+  fi
+fi
+
+# rm first: the previous install chmods the dex 400, so a plain overwrite fails.
+rm -f "$PREFIX/bin/rish" "$PREFIX/bin/rish_shizuku.dex"
+cp -f "$STAGE/rish" "$STAGE/rish_shizuku.dex" "$PREFIX/bin/" || die "copy failed"
 chmod 755 "$PREFIX/bin/rish"
-# Android 14+ refuses to app_process a writable dex
+# Android 14+ refuses to app_process a writable dex.
 chmod 400 "$PREFIX/bin/rish_shizuku.dex"
-# rish defaults RISH_APPLICATION_ID to the literal "PKG"; bake in com.termux so
-# it works from non-interactive shells (the agent's tool calls) too.
-sed -i 's|RISH_APPLICATION_ID="PKG"|RISH_APPLICATION_ID="com.termux"|' "$PREFIX/bin/rish" || warn "could not patch rish default"
 ok "installed rish + rish_shizuku.dex"
 
-if ! grep -q 'RISH_APPLICATION_ID' "$HOME/.bashrc" 2>/dev/null; then
-  printf 'export RISH_APPLICATION_ID=com.termux\n' >> "$HOME/.bashrc"
-fi
-export RISH_APPLICATION_ID=com.termux
+# rish defaults RISH_APPLICATION_ID to the literal "PKG"; bake in com.termux so
+# it also works from non-interactive shells (the agent's tool calls).
+sed -i 's|RISH_APPLICATION_ID="PKG"|RISH_APPLICATION_ID="com.termux"|' "$PREFIX/bin/rish" \
+  || warn "could not patch the rish default"
+
+for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+  [ -e "$rc" ] || continue
+  grep -q 'RISH_APPLICATION_ID' "$rc" 2>/dev/null || \
+    printf 'export RISH_APPLICATION_ID=com.termux\n' >> "$rc"
+done
 ok "RISH_APPLICATION_ID=com.termux"
 
 echo
 info "asking Shizuku for a shell..."
-out="$(rish -c 'id; pm list packages -3 | wc -l' 2>&1)"
+out="$(RISH_APPLICATION_ID=com.termux rish -c 'id; pm list packages -3 | wc -l' 2>&1)"
 echo "$out"
 
 case "$out" in
-  *uid=2000*) ok "uid 2000 confirmed — the agent can manage apps now" ;;
-  *) warn "did not get uid 2000 — is Shizuku still running? open the app and check" ;;
+  *uid=2000*) ok "uid 2000 confirmed — the agent can manage apps now"
+              info "try: ocphone sh 'pm list packages -3'" ;;
+  *)          warn "did not get uid 2000 — open Shizuku and press Start, then re-run" ;;
 esac

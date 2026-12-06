@@ -16,15 +16,19 @@ cat "$S" 2>/dev/null || echo "     (missing)"
 info "sources.list.d:"
 ls "$PREFIX/etc/apt/sources.list.d/" 2>/dev/null || echo "     (empty)"
 
-if ! grep -qs 'termux' "$S" 2>/dev/null; then
-  info "no termux source configured — writing the Cloudflare mirror"
+if ! grep -qEs '^[[:space:]]*deb[[:space:]].*termux' "$S" 2>/dev/null; then
+  info "no usable termux deb line — writing the Cloudflare mirror"
   printf 'deb https://packages-cf.termux.dev/apt/termux-main stable main\n' > "$S" \
     || die "could not write $S"
   ok "wrote $S"
 fi
 
 info "apt update"
-apt update || die "apt update failed"
+if ! apt update; then
+  warn "apt update failed against the configured mirror — switching to packages-cf.termux.dev"
+  printf 'deb https://packages-cf.termux.dev/apt/termux-main stable main\n' > "$S"
+  apt update || die "apt update failed even after switching mirrors"
+fi
 
 info "apt full-upgrade (this is the real fix — hundreds of MB)"
 apt -y -o Dpkg::Options::=--force-confnew full-upgrade || warn "apt full-upgrade reported problems"
