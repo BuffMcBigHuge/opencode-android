@@ -1,0 +1,99 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ocphone doctor — check every prerequisite and say what is wrong in one pass.
+# Run inside Termux:  bash bin/doctor
+set -u
+
+pass=0; warn=0; fail=0
+ok()   { pass=$((pass+1)); printf '  \033[32mPASS\033[0m  %s\n' "$*"; }
+note() { warn=$((warn+1)); printf '  \033[33mWARN\033[0m  %s\n' "$*"; }
+bad()  { fail=$((fail+1)); printf '  \033[31mFAIL\033[0m  %s\n' "$*"; }
+sec()  { printf '\n%s\n' "$*"; }
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3>&- 3<&- ; }
+rish_ok()   { command -v rish >/dev/null 2>&1 && rish -c 'id' 2>/dev/null | grep -q 'uid=2000'; }
+adb_ok()    { command -v adb  >/dev/null 2>&1 && adb devices 2>/dev/null | grep -qE '^\S+\s+device$'; }
+
+sec "host"
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX" ]; then ok "running inside Termux ($PREFIX)"
+else bad "not Termux — this script only runs inside a Termux shell"; fi
+
+arch="$(uname -m 2>/dev/null)"
+[ "$arch" = "aarch64" ] && ok "arch $arch" || bad "arch $arch — the bionic opencode build is aarch64 only"
+
+rel="$(getprop ro.build.version.release 2>/dev/null)"
+sdk="$(getprop ro.build.version.sdk 2>/dev/null)"
+case "${sdk:-0}" in
+  ''|*[!0-9]*) note "could not read Android API level" ;;
+  *) [ "$sdk" -ge 26 ] && ok "Android $rel (API $sdk)" || bad "Android $rel (API $sdk) — needs 8.0 / API 26+" ;;
+esac
+
+[ -n "${TERMUX_VERSION:-}" ] && ok "Termux $TERMUX_VERSION" || note "could not read TERMUX_VERSION"
+
+sec "packages"
+if node -v >/dev/null 2>&1; then
+  v="$(node -p 'process.versions.node' 2>/dev/null)"
+  if [ "$(printf '%s\n%s\n' "$v" 24.14.0 | sort -V | head -1)" = "24.14.0" ]; then
+    ok "node $v"
+  else
+    bad "node $v — OpenChamber needs >= 24.14 (pkg upgrade nodejs)"
+  fi
+else
+  bad "node missing or broken — run: pkg install nodejs"
+fi
+
+curl --version >/dev/null 2>&1 && ok "curl $(curl --version | head -1 | cut -d' ' -f2)" \
+  || bad "curl broken (classic partial upgrade) — run bin/repair-termux"
+
+command -v git  >/dev/null 2>&1 && ok "git present"   || note "git missing (pkg install git)"
+command -v tudo >/dev/null 2>&1 && ok "tudo present"  || bad "tudo missing — boot hook cannot fix shebangs without it (pkg install tudo)"
+
+if command -v opencode >/dev/null 2>&1; then ok "opencode $(opencode --version 2>/dev/null | head -1)"
+else bad "opencode missing — see README step 2"; fi
+
+if command -v openchamber >/dev/null 2>&1; then
+  ok "openchamber present"
+  real="$(readlink -f "$(command -v openchamber)" 2>/dev/null)"
+  head1="$(head -1 "$real" 2>/dev/null)"
+  case "$head1" in
+    '#!/usr/bin/env '*) bad "shim shebang is $head1 — will fail in boot context; run: termux-fix-shebang $real" ;;
+    '#!'*) ok "shim shebang is absolute" ;;
+    *) note "could not read shim shebang" ;;
+  esac
+else
+  bad "openchamber missing — see README step 3"
+fi
+
+sec "services"
+port_open 4096 && ok "opencode listening on 4096"    || bad "opencode not listening on 4096 (ocphone start)"
+port_open 3000 && ok "openchamber listening on 3000" || bad "openchamber not listening on 3000 (ocphone start)"
+
+sec "device shell"
+if rish_ok; then
+  ok "Shizuku shell available (uid 2000) — preferred channel"
+elif command -v rish >/dev/null 2>&1; then
+  bad "rish installed but not returning uid 2000 — start Shizuku, then retry"
+else
+  note "rish not installed (bin/rish-setup) — falling back to adb"
+fi
+
+if adb_ok; then ok "adb connected"; else note "adb not connected (fine if rish works)"; fi
+
+sec "persistence"
+if [ -x "$HOME/.termux/boot/ocphone.sh" ]; then ok "boot hook present and executable"
+else bad "no boot hook — run: ocphone boot"; fi
+
+case "$(head -1 "$HOME/.termux/boot/ocphone.sh" 2>/dev/null)" in
+  '#!/data/data/com.termux/files/usr/bin/sh'|'#!/data/data/com.termux/files/usr/bin/bash') ok "hook has an absolute interpreter" ;;
+  '') : ;;
+  *) bad "hook shebang is not absolute — it will not run at boot" ;;
+esac
+
+grep -qs 'tudo' "$HOME/.termux/boot/ocphone.sh" 2>/dev/null \
+  && ok "hook routes through tudo (correct for plugin context)" \
+  || note "hook does not use tudo — shebang scripts may fail at boot"
+
+if [ -f "$HOME/.config/ocphone/env" ]; then ok "credentials file present"; else note "no credentials yet (ocphone start creates them)"; fi
+
+sec "verdict"
+printf '  %d pass · %d warn · %d fail\n\n' "$pass" "$warn" "$fail"
+[ "$fail" -eq 0 ] || exit 1

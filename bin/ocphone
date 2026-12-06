@@ -1,0 +1,402 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ocphone — run OpenCode + OpenChamber natively on an Android phone (Termux, no root, no proot)
+#   ocphone install   # one-time: survive-hooks, opencode, openchamber, boot hook
+#   ocphone boot      # rewrite the boot hook + sync this script to $PREFIX/bin
+#   ocphone start ; ocphone stop ; ocphone status ; ocphone logs
+#   ocphone sh '<cmd>'  # run a device command as uid 2000 (rish or adb)
+#   ocphone survive   # grant the agent shell access to the device
+#
+# The OpenChamber app connects to http://127.0.0.1:3000
+# OpenChamber talks to opencode at http://127.0.0.1:4096
+
+OCPHONE_VER=12
+set -uo pipefail
+
+OC_PORT="${OC_PORT:-4096}"
+OCH_PORT="${OCH_PORT:-3000}"
+OCH_VER="${OCH_VER:-2.9.0}"
+
+CONF="$HOME/.config/ocphone"
+LOGS="$CONF/logs"
+ENVF="$CONF/env"
+
+ok()   { printf '\033[32m  ok\033[0m %s\n' "$*"; }
+info() { printf '\033[36m  ..\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m  !!\033[0m %s\n' "$*"; }
+err()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rand()      { LC_ALL=C tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32; }
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3>&- 3<&- ; }
+
+wait_port() {
+  local i=0 max="${2:-90}"
+  until port_open "$1"; do
+    i=$((i + 1)); [ "$i" -gt "$max" ] && return 1
+    sleep 1
+  done
+}
+
+need_termux() {
+  [ -n "${PREFIX:-}" ] || die "This must run inside Termux."
+  [ -n "${HOME:-}" ]   || die "HOME is not set."
+}
+
+load_env() {
+  mkdir -p "$CONF" "$LOGS"
+  if [ ! -f "$ENVF" ]; then
+    ( umask 077; printf 'OC_PASSWORD=%s\nUI_PASSWORD=%s\n' "$(rand)" "$(rand)" > "$ENVF" )
+  fi
+  # shellcheck disable=SC1090
+  . "$ENVF"
+}
+
+# ---------------------------------------------------------- survive android
+
+# ---------------------------------------------------------- shell channel
+
+# Prefer Shizuku (rish): no pairing, no ports, no mDNS, and it costs one tap
+# in the Shizuku app after a reboot. adb is the fallback.
+rish_ok()        { command -v rish >/dev/null 2>&1 && rish -c 'id' 2>/dev/null | grep -q 'uid=2000'; }
+adb_connected()  { command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | grep -qE '^\S+\s+device$'; }
+
+shell_run() {
+  if rish_ok; then
+    rish -c "$*"
+  elif adb_connected; then
+    adb shell "$*"
+  else
+    warn "no shell channel — install rish (bin/rish-setup) or run: ocphone survive"
+    return 1
+  fi
+}
+
+survive_settings() {
+  info "keeping Termux alive in the background"
+  command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+  shell_run "settings put global settings_enable_monitor_phantom_procs false" >/dev/null 2>&1 \
+    && ok "phantom-process killer disabled" \
+    || warn "could not disable the phantom-process killer"
+  shell_run "cmd deviceidle whitelist +com.termux" >/dev/null 2>&1 && ok "battery whitelist ok"
+  shell_run "cmd appops set com.termux RUN_IN_BACKGROUND allow" >/dev/null 2>&1
+  shell_run "cmd appops set com.termux WAKE_LOCK allow" >/dev/null 2>&1
+  shell_run "cmd appops set com.termux SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow" >/dev/null 2>&1
+  shell_run "cmd appops set com.termux SYSTEM_EXEMPT_FROM_HIBERNATION allow" >/dev/null 2>&1
+  shell_run "am set-standby-bucket com.termux active" >/dev/null 2>&1
+}
+
+adb_reconnect() {
+  adb_connected && return 0
+  local svc
+  svc="$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/ {print $3; exit}')"
+  if [ -n "$svc" ]; then
+    info "discovered $svc over mDNS"
+    adb connect "$svc" >/dev/null 2>&1
+    if adb_connected; then ok "reconnected to $svc"; return 0; fi
+  fi
+  return 1
+}
+
+cmd_survive() {
+  need_termux
+
+  if rish_ok; then
+    ok "Shizuku shell available (uid 2000) — no pairing needed"
+    survive_settings
+    return
+  fi
+
+  command -v adb >/dev/null 2>&1 || {
+    info "installing android-tools (small; done before anything heavy)"
+    pkg install -y android-tools || die "android-tools install was killed or failed"
+  }
+
+  if adb_connected; then
+    ok "adb already connected"
+    survive_settings
+    return
+  fi
+
+  adb_reconnect && { survive_settings; return; }
+
+  echo
+  echo "  Android is killing long installs. To stop it we need one adb pairing."
+  echo "  On the phone, right now:"
+  echo "      Settings → Developer options → Wireless debugging   (turn it ON)"
+  echo "      tap  'Pair device with pairing code'"
+  echo "  Keep Termux in split screen — closing that dialog cancels the pairing."
+  echo
+  read -r -p "  pairing port: " pport
+  read -r -p "  six-digit code: " pcode
+  [ -n "${pport:-}" ] && [ -n "${pcode:-}" ] || { warn "skipped adb pairing"; return 1; }
+
+  adb pair "127.0.0.1:$pport" "$pcode" || { warn "pairing failed"; return 1; }
+
+  read -r -p "  now the port under 'IP address & Port': " cport
+  [ -n "${cport:-}" ] || { warn "no connect port"; return 1; }
+  adb connect "127.0.0.1:$cport" || { warn "connect failed"; return 1; }
+  adb devices
+
+  info "pinning adbd to 5555 so you never hunt for the random port again"
+  adb tcpip 5555 >/dev/null 2>&1 || true
+  sleep 2
+  adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+
+  survive_settings
+  ok "adb live inside Termux — try: adb shell pm list packages | head"
+}
+
+# ---------------------------------------------------------------- install
+
+install_pkgs() {
+  info "updating package index"
+  pkg update -y >/dev/null 2>&1 || warn "pkg update had problems, continuing"
+
+  info "upgrading the base system"
+  info "  a 2022 bootstrap ships an old libssl; the repo's curl/node are built against"
+  info "  a newer one, which is what produces 'cannot locate symbol SSL_set_quic...'"
+  pkg upgrade -y -o Dpkg::Options::=--force-confold || warn "pkg upgrade reported problems"
+
+  local want="" p
+  for p in nodejs curl git tudo; do
+    case "$p" in
+      nodejs) node -v                >/dev/null 2>&1 || want="$want nodejs" ;;
+      curl)   curl --version         >/dev/null 2>&1 || want="$want curl" ;;
+      git)    command -v git         >/dev/null 2>&1 || want="$want git" ;;
+      tudo)   command -v tudo        >/dev/null 2>&1 || want="$want tudo" ;;
+    esac
+  done
+  if [ -n "$want" ]; then
+    info "installing$want"
+    pkg install -y $want || die "pkg install failed"
+  fi
+
+  curl --version >/dev/null 2>&1 || die "curl is still broken after the upgrade — run: pkg upgrade -y"
+  node -v        >/dev/null 2>&1 || die "node is still broken after the upgrade — run: pkg upgrade -y"
+
+  local v
+  v="$(node -p 'process.versions.node' 2>/dev/null || echo 0.0.0)"
+  if [ "$(printf '%s\n%s\n' "$v" 24.14.0 | sort -V | head -1)" != "24.14.0" ]; then
+    warn "node $v is older than the 24.14 the OpenChamber server requires"
+  else
+    ok "node $v"
+  fi
+  ok "curl $(curl --version 2>/dev/null | head -1 | cut -d' ' -f2)"
+}
+
+install_opencode() {
+  if command -v opencode >/dev/null 2>&1; then
+    ok "opencode already installed ($(opencode --version 2>/dev/null | head -1))"
+    return
+  fi
+  info "adding the bionic opencode apt repo (bd-loser/opencode-bionic)"
+  mkdir -p "$PREFIX/etc/apt/trusted.gpg.d" "$PREFIX/etc/apt/sources.list.d"
+  curl -fsSL https://bd-loser.github.io/opencode-bionic/opencode-bionic.gpg \
+    -o "$PREFIX/etc/apt/trusted.gpg.d/opencode-bionic.gpg" || die "could not fetch repo key"
+  printf 'deb [arch=aarch64] https://bd-loser.github.io/opencode-bionic stable main\n' \
+    > "$PREFIX/etc/apt/sources.list.d/opencode-bionic.list"
+
+  pkg update -y >/dev/null 2>&1 || true
+  pkg install -y opencode || die "opencode install failed"
+  command -v opencode >/dev/null 2>&1 || die "opencode binary still missing"
+  ok "opencode $(opencode --version 2>/dev/null | head -1)"
+}
+
+install_openchamber() {
+  if command -v openchamber >/dev/null 2>&1; then
+    ok "openchamber already installed"
+    return
+  fi
+  info "installing @openchamber/web@$OCH_VER — node-pty and the speech models have no"
+  info "  android-arm64 builds, so their postinstalls are skipped on purpose. Terminal and"
+  info "  dictation stay broken; chat, git, files and diffs work because they load lazily."
+  npm install -g --ignore-scripts --force "@openchamber/web@$OCH_VER" 2>&1 | tail -5
+  command -v openchamber >/dev/null 2>&1 || die "openchamber binary missing after install"
+  ok "openchamber installed"
+  fix_shebangs
+}
+
+install_self() {
+  [ -n "${PREFIX:-}" ] || return 0
+  [ -f "$0" ] || return 0
+  local dst="$PREFIX/bin/ocphone"
+  [ "$(readlink -f "$0" 2>/dev/null)" = "$dst" ] && return 0
+  cp -f "$0" "$dst" 2>/dev/null
+  chmod +x "$dst" 2>/dev/null
+  if grep -qs "OCPHONE_VER=$OCPHONE_VER" "$dst"; then
+    ok "synced $dst (v$OCPHONE_VER)"
+  else
+    warn "FAILED to sync $dst — the boot hook will run a stale copy"
+    warn "fix by hand: cp <this-script> \$PREFIX/bin/ocphone"
+  fi
+}
+
+fix_shebangs() {
+  command -v termux-fix-shebang >/dev/null 2>&1 || { warn "termux-fix-shebang missing"; return 0; }
+  local bin real
+  bin="$(command -v openchamber 2>/dev/null)"
+  [ -n "$bin" ] || return 0
+  real="$(readlink -f "$bin" 2>/dev/null)"
+  [ -n "$real" ] || real="$bin"
+  if termux-fix-shebang "$real" >/dev/null 2>&1; then
+    ok "shebang rewritten for $real"
+  else
+    warn "could not rewrite shebang for $real"
+  fi
+}
+
+install_boot() {
+  mkdir -p "$HOME/.termux/boot"
+  cat > "$HOME/.termux/boot/ocphone.sh" <<BOOT
+#!/data/data/com.termux/files/usr/bin/sh
+# written by ocphone v$OCPHONE_VER — runs at boot via Termux:Boot
+# LMKD kills this process within seconds of boot, so it must spawn and exit.
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=$HOME
+export PATH=/data/data/com.termux/files/usr/bin:\$PATH
+export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib
+export TMPDIR=/data/data/com.termux/files/usr/tmp
+LOG=/sdcard/ocphone-boot.log
+printf '=== boot %s ===\n' "\$(date)" >> \$LOG 2>&1
+/data/data/com.termux/files/usr/bin/termux-wake-lock >> \$LOG 2>&1
+OC=/data/data/com.termux/files/usr/bin/ocphone
+TUDO=/data/data/com.termux/files/usr/bin/tudo
+SETSID=/data/data/com.termux/files/usr/bin/setsid
+# tudo reloads the full Termux environment (LD_PRELOAD / libtermux-exec) for
+# plugin contexts. Termux:Boot does NOT set it, so any script with a
+# #!/usr/bin/env shebang dies with ENOENT without this.
+LAUNCH="\$OC"
+[ -x "\$TUDO" ] && LAUNCH="\$TUDO \$OC"
+if [ -x "\$SETSID" ]; then
+  setsid sh -c "\$LAUNCH start" >> \$LOG 2>&1 < /dev/null &
+else
+  sh -c "\$LAUNCH start" >> \$LOG 2>&1 < /dev/null &
+fi
+printf 'spawned pid %s\n' "\$!" >> \$LOG 2>&1
+BOOT
+  chmod +x "$HOME/.termux/boot/ocphone.sh"
+  ok "boot hook written (~/.termux/boot/ocphone.sh)"
+  info "log: /sdcard/ocphone-boot.log"
+}
+
+# ---------------------------------------------------------------- runtime
+
+start_opencode() {
+  if port_open "$OC_PORT"; then ok "opencode already listening on $OC_PORT"; return; fi
+  info "starting opencode on 127.0.0.1:$OC_PORT"
+  local help args=(serve)
+  help="$(opencode serve --help 2>&1 || true)"
+  printf '%s' "$help" | grep -q -- '--port'     && args+=(--port "$OC_PORT")
+  printf '%s' "$help" | grep -q -- '--hostname' && args+=(--hostname 127.0.0.1)
+
+  OPENCODE_PASSWORD="$OC_PASSWORD" nohup opencode "${args[@]}" </dev/null >"$LOGS/opencode.log" 2>&1 &
+  echo $! > "$CONF/opencode.pid"
+  wait_port "$OC_PORT" 120 || { tail -n 20 "$LOGS/opencode.log"; die "opencode did not come up"; }
+  ok "opencode up"
+}
+
+start_openchamber() {
+  if port_open "$OCH_PORT"; then ok "openchamber already listening on $OCH_PORT"; return; fi
+  info "starting openchamber on 127.0.0.1:$OCH_PORT"
+  local bin
+  bin="$(command -v openchamber 2>/dev/null)"
+  [ -n "$bin" ] || die "openchamber not found on PATH"
+
+  # Run it through node explicitly. The npm bin shim starts with
+  # #!/usr/bin/env node, and Android has no /usr/bin/env; Termux normally
+  # papers over that with libtermux-exec's LD_PRELOAD, which does not exist
+  # in the Termux:Boot environment. exec'ing node directly avoids the shebang.
+  OPENCODE_HOST="http://127.0.0.1:$OC_PORT" \
+  OPENCODE_SKIP_START=true \
+  OPENCODE_PASSWORD="$OC_PASSWORD" \
+  OPENCHAMBER_UI_PASSWORD="$UI_PASSWORD" \
+    nohup node "$bin" --port "$OCH_PORT" --foreground </dev/null >"$LOGS/openchamber.log" 2>&1 &
+  echo $! > "$CONF/openchamber.pid"
+
+  if ! wait_port "$OCH_PORT" 300; then
+    warn "openchamber did not answer within 300s — it may still be starting"
+    tail -n 20 "$LOGS/openchamber.log"
+    return 1
+  fi
+  ok "openchamber up"
+}
+
+print_connect() {
+  printf '\n  address   http://127.0.0.1:%s\n  password  %s\n\n' "$OCH_PORT" "$UI_PASSWORD"
+  printf '  Logs: %s\n\n' "$LOGS"
+}
+
+cmd_start() {
+  need_termux; load_env
+  command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+  command -v tudo >/dev/null 2>&1 || pkg install -y tudo >/dev/null 2>&1 || warn "tudo install failed"
+  fix_shebangs
+  start_opencode
+  start_openchamber
+  print_connect
+}
+
+cmd_stop() {
+  local f pid
+  for f in openchamber opencode; do
+    if [ -f "$CONF/$f.pid" ]; then
+      pid="$(cat "$CONF/$f.pid" 2>/dev/null)"
+      [ -n "$pid" ] && kill "$pid" 2>/dev/null && ok "stopped $f"
+      rm -f "$CONF/$f.pid"
+    fi
+  done
+  command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
+}
+
+cmd_status() {
+  need_termux; load_env
+  port_open "$OC_PORT"  && ok  "opencode    on $OC_PORT"  || err "opencode    down"
+  port_open "$OCH_PORT" && ok  "openchamber on $OCH_PORT" || err "openchamber down"
+  adb_connected && ok "adb connected" || warn "adb not connected"
+  printf '\n'; tail -n 3 "$LOGS/opencode.log" 2>/dev/null
+  printf '\n'; tail -n 3 "$LOGS/openchamber.log" 2>/dev/null
+}
+
+cmd_sh() {
+  need_termux
+  [ -n "${1:-}" ] || die "usage: ocphone sh '<command>'"
+  shell_run "$@"
+}
+
+cmd_logs() { exec tail -n 60 -f "$LOGS/${1:-openchamber}.log"; }
+
+# ---------------------------------------------------------------- main
+
+cmd_install() {
+  need_termux
+  echo
+  echo "  ocphone v$OCPHONE_VER · OpenCode + OpenChamber, natively on Android"
+  echo
+  command -v termux-wake-lock >/dev/null 2>&1 && { termux-wake-lock; ok "wakelock held"; }
+  install_pkgs
+  install_opencode
+  install_openchamber
+  install_boot
+  echo
+  ok "install complete"
+  cmd_start
+}
+
+usage() {
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-install}" in
+  install) install_self; cmd_install ;;
+  survive) cmd_survive ;;
+  adb)     install_self; cmd_survive ;;
+  reconnect) adb_reconnect || warn "could not find the device over mDNS — run: ocphone survive" ;;
+  sh)      shift; cmd_sh "$@" ;;
+  boot)    install_self; install_boot ;;
+  start)   install_self; cmd_start ;;
+  stop)    cmd_stop ;;
+  status)  cmd_status ;;
+  logs)    cmd_logs "${2:-openchamber}" ;;
+  adb)     cmd_survive ;;
+  *)       usage; exit 1 ;;
+esac

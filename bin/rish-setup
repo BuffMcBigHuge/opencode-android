@@ -1,0 +1,37 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Install rish (Shizuku shell client) into Termux and prove it gets uid 2000.
+# Replaces the whole adb pairing/port dance with: rish -c "pm list packages -3"
+set -u
+
+ok()   { printf '\033[32m  ok\033[0m %s\n' "$*"; }
+info() { printf '\033[36m  ..\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m  !!\033[0m %s\n' "$*"; }
+
+for f in rish rish_shizuku.dex; do
+  [ -f "/sdcard/$f" ] || { warn "missing /sdcard/$f"; exit 1; }
+done
+
+cp -f /sdcard/rish /sdcard/rish_shizuku.dex "$PREFIX/bin/" || { warn "copy failed"; exit 1; }
+chmod 755 "$PREFIX/bin/rish"
+# Android 14+ refuses to app_process a writable dex
+chmod 400 "$PREFIX/bin/rish_shizuku.dex"
+# rish defaults RISH_APPLICATION_ID to the literal "PKG"; bake in com.termux so
+# it works from non-interactive shells (the agent's tool calls) too.
+sed -i 's|RISH_APPLICATION_ID="PKG"|RISH_APPLICATION_ID="com.termux"|' "$PREFIX/bin/rish" || warn "could not patch rish default"
+ok "installed rish + rish_shizuku.dex"
+
+if ! grep -q 'RISH_APPLICATION_ID' "$HOME/.bashrc" 2>/dev/null; then
+  printf 'export RISH_APPLICATION_ID=com.termux\n' >> "$HOME/.bashrc"
+fi
+export RISH_APPLICATION_ID=com.termux
+ok "RISH_APPLICATION_ID=com.termux"
+
+echo
+info "asking Shizuku for a shell..."
+out="$(rish -c 'id; pm list packages -3 | wc -l' 2>&1)"
+echo "$out"
+
+case "$out" in
+  *uid=2000*) ok "uid 2000 confirmed — the agent can manage apps now" ;;
+  *) warn "did not get uid 2000 — is Shizuku still running? open the app and check" ;;
+esac
