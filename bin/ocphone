@@ -6,11 +6,12 @@
 #   ocphone sh '<cmd>'  # run a device command as uid 2000 (rish or adb)
 #   ocphone survive   # grant the agent shell access to the device
 #   ocphone lan [on|off]  # expose the server to your Wi-Fi (off = loopback only)
+#   ocphone update    # pull the latest script from the repo
 #
 # The OpenChamber app connects to http://127.0.0.1:3000
 # OpenChamber talks to opencode at http://127.0.0.1:4096
 
-OCPHONE_VER=13
+OCPHONE_VER=14
 set -uo pipefail
 
 OC_PORT="${OC_PORT:-4096}"
@@ -356,6 +357,24 @@ print_connect() {
   printf '  Logs: %s\n\n' "$LOGS"
 }
 
+cmd_update() {
+  need_termux
+  command -v curl >/dev/null 2>&1 || die "curl missing"
+  local repo="${OCPHONE_REPO:-BuffMcBigHuge/opencode-android}"
+  local url="https://raw.githubusercontent.com/$repo/main/bin/ocphone"
+  local tmp="$CONF/ocphone.new"
+  mkdir -p "$CONF"
+  info "fetching $repo@main"
+  curl -fsSL "$url" -o "$tmp" || die "download failed"
+  grep -qs 'OCPHONE_VER=' "$tmp" || die "downloaded file does not look like ocphone"
+  local newver
+  newver="$(grep -m1 '^OCPHONE_VER=' "$tmp" | cut -d= -f2)"
+  install -m 700 "$tmp" "$PREFIX/bin/ocphone" || die "could not write $PREFIX/bin/ocphone"
+  rm -f "$tmp"
+  ok "updated $PREFIX/bin/ocphone to v$newver (was v$OCPHONE_VER)"
+  info "run 'ocphone boot' if the boot hook format changed"
+}
+
 cmd_lan() {
   need_termux; load_env
   case "${1:-on}" in
@@ -438,6 +457,7 @@ case "${1:-install}" in
   boot)      install_self; install_boot ;;
   sh)        shift; cmd_sh "$@" ;;
   lan)       install_self; cmd_lan "${2:-on}" ;;
+  update)    cmd_update ;;
   survive)   install_self; cmd_survive ;;
   adb)       install_self; cmd_survive ;;
   reconnect) adb_reconnect || warn "could not find the device over mDNS — run: ocphone survive" ;;
