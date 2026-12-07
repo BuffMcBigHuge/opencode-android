@@ -13,7 +13,7 @@
 # The OpenChamber app connects to http://127.0.0.1:3000
 # OpenChamber talks to opencode at http://127.0.0.1:4096
 
-OCPHONE_VER=17
+OCPHONE_VER=18
 set -uo pipefail
 
 OC_PORT="${OC_PORT:-4096}"
@@ -444,17 +444,34 @@ cmd_update() {
   need_termux
   command -v curl >/dev/null 2>&1 || die "curl missing"
   local repo="${OCPHONE_REPO:-BuffMcBigHuge/opencode-android}"
-  local url="https://raw.githubusercontent.com/$repo/main/bin/ocphone"
+  local base="https://raw.githubusercontent.com/$repo/main/bin"
   local tmp="$CONF/ocphone.new"
   mkdir -p "$CONF"
   info "fetching $repo@main"
-  curl -fsSL "$url" -o "$tmp" || die "download failed"
+
+  curl -fsSL "$base/ocphone" -o "$tmp" || die "download failed"
   grep -qs 'OCPHONE_VER=' "$tmp" || die "downloaded file does not look like ocphone"
   local newver
   newver="$(grep -m1 '^OCPHONE_VER=' "$tmp" | cut -d= -f2)"
   install -m 700 "$tmp" "$PREFIX/bin/ocphone" || die "could not write $PREFIX/bin/ocphone"
   rm -f "$tmp"
-  ok "updated $PREFIX/bin/ocphone to v$newver (was v$OCPHONE_VER)"
+  ok "ocphone v$newver (was v$OCPHONE_VER)"
+
+  # These move with it. ocphone-doctor especially: it is the thing that names a
+  # failure, so a stale copy misdiagnoses the version that replaced it.
+  local pair src name bad=0
+  for pair in doctor:ocphone-doctor repair-termux:ocphone-repair rish-setup:ocphone-rish; do
+    src="${pair%%:*}"; name="${pair##*:}"
+    if curl -fsSL "$base/$src" -o "$tmp" 2>/dev/null; then
+      install -m 700 "$tmp" "$PREFIX/bin/$name" || { warn "could not write $name"; bad=1; }
+    else
+      warn "could not fetch bin/$src"
+      bad=1
+    fi
+    rm -f "$tmp"
+  done
+  [ "$bad" = 0 ] && ok "doctor, repair and rish-setup refreshed"
+
   info "run 'ocphone boot' if the boot hook format changed"
 }
 
