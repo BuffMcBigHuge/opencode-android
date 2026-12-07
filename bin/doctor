@@ -70,7 +70,16 @@ fi
 
 sec "services"
 OCP="${OC_PORT:-4096}"; OHCP="${OCH_PORT:-3000}"
-port_open "$OCP"  && ok "opencode listening on $OCP"     || bad "opencode not listening on $OCP (ocphone start)"
+if port_open "$OCP"; then
+  ok "opencode listening on $OCP"
+else
+  svc="$(opencode service status 2>/dev/null | sed -nE 's#.*:([0-9]+)/?$#\1#p' | head -1)"
+  if [ -n "${svc:-}" ] && [ "$svc" != "$OCP" ] && port_open "$svc"; then
+    bad "opencode is on :$svc, not :$OCP — its service drifted on a self-restart; run: ocphone restart"
+  else
+    bad "opencode not listening on $OCP (ocphone start)"
+  fi
+fi
 port_open "$OHCP" && ok "openchamber listening on $OHCP" || bad "openchamber not listening on $OHCP (ocphone start)"
 
 sec "device shell"

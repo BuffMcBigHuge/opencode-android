@@ -113,6 +113,50 @@ Workable, but adbd takes a new port each boot, so it needs reconnecting.
 
 ---
 
+## Teaching the agent it's on a phone
+
+The agent runs as the Termux uid: it cannot see the screen, the other apps, or
+the package manager. `ocphone agents` installs a global
+`~/.config/opencode/AGENTS.md` — source of truth
+[docs/AGENTS.android.md](docs/AGENTS.android.md) — that states the two uids, the
+one command that crosses between them, and the handful of things never to do:
+rebind the servers, `force-stop com.termux`, write secrets to `/sdcard`, or run
+`pkg upgrade` from a boot context.
+
+An `AGENTS.md` you already had is backed up, not replaced. Edits apply live;
+`/reload` forces a full reload.
+
+## MCP servers and skills
+
+**Skills are just files.** A skill is a `SKILL.md` (plus optional scripts) under
+`~/.config/opencode/skills`, `~/.claude/skills`, or `~/.agents/skills`. Copy the
+directory to the phone and it works. The scripts beside it are the real limit:
+anything that shells out to `ffmpeg`, Playwright, or a desktop app needs that
+installed in Termux too.
+
+**MCP servers come in three kinds**, and only two are worth porting:
+
+| Kind | What it is | On the phone |
+|---|---|---|
+| `remote` | Streamable HTTP URL | works as-is; OAuth opens Chrome on the device |
+| `local`, pure JS/Python | API wrappers started with `npx -y …` | works, after `pkg install nodejs` / `python` |
+| `local`, native or desktop-bound | a macOS app, a browser extension, a Rust binary | can't run — bridge it instead |
+
+Don't port the third kind. Run it on the machine that has the thing and expose
+its stdio transport over HTTP:
+
+```sh
+npx -y supergateway --config mcp.json
+```
+
+One port, one path per server. Give each entry `"outputTransport":
+"streamableHttp"`, bind `--host 127.0.0.1`, and reach it over Tailscale — never a
+forwarded public port. The phone then adds it like any other remote server:
+
+```sh
+opencode mcp add <name> --global --url http://<host>:8000/<name>/mcp
+```
+
 ## From another machine
 
 Both servers bind loopback by default, so nothing on your network can reach them.
@@ -171,6 +215,7 @@ ocphone stop
 ocphone status
 ocphone logs [opencode|openchamber|boot]
 ocphone sh '<cmd>'  # run a command as uid 2000 (rish or adb)
+ocphone agents      # install the Android AGENTS.md the agent reads every session
 ocphone boot        # rewrite the boot hook, sync to $PREFIX/bin
 ocphone lan [on|off] # bind 0.0.0.0 (laptop access) or loopback only
 ocphone update      # upgrade the scripts from this repo

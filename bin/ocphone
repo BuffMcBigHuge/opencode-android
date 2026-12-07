@@ -4,6 +4,7 @@
 #   ocphone start     # start both; --quiet suppresses credentials (boot path)
 #   ocphone stop | restart | status | logs [name]
 #   ocphone sh '<cmd>'    # run a device command as uid 2000 (rish or adb)
+#   ocphone agents [--print]  # install the Android AGENTS.md the agent reads first
 #   ocphone survive   # grant the agent shell access to the device
 #   ocphone lan [on|off]  # expose the server to your Wi-Fi (off = loopback only)
 #   ocphone update    # pull the latest script from the repo
@@ -12,7 +13,7 @@
 # The OpenChamber app connects to http://127.0.0.1:3000
 # OpenChamber talks to opencode at http://127.0.0.1:4096
 
-OCPHONE_VER=15
+OCPHONE_VER=17
 set -uo pipefail
 
 OC_PORT="${OC_PORT:-4096}"
@@ -333,8 +334,46 @@ BOOT
 
 # ---------------------------------------------------------------- runtime
 
+# The port opencode answers on belongs to its background service, not to the
+# process `opencode serve` starts. The service persists hostname/port/password
+# in ~/.config/opencode/service.json and rebinds from that file whenever it
+# restarts itself — so a self-restart that happens without those pinned picks an
+# ephemeral port, and OpenChamber, told to expect $OC_PORT, goes dark while
+# opencode is in fact healthy. Pin all three before every start.
+oc_service_supported() { opencode service --help 2>&1 | grep -q -- 'restart'; }
+
+oc_service_pin() {
+  oc_service_supported || return 1
+  opencode service set hostname 127.0.0.1 >/dev/null 2>&1 || true
+  opencode service set port "$OC_PORT"        >/dev/null 2>&1 || true
+  if [ -n "${OC_PASSWORD:-}" ]; then
+    opencode service set password "$OC_PASSWORD" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# The port the service says it is on, or empty. Used to tell "down" apart from
+# "running fine somewhere OpenChamber is not looking".
+oc_service_port() {
+  oc_service_supported || return 0
+  opencode service status 2>/dev/null \
+    | sed -nE 's#.*:([0-9]+)/?$#\1#p' \
+    | head -1
+}
+
 start_opencode() {
+  oc_service_pin
+
   if port_open "$OC_PORT"; then ok "opencode already listening on $OC_PORT"; return; fi
+
+  local sway
+  sway="$(oc_service_port)"
+  if [ -n "$sway" ] && [ "$sway" != "$OC_PORT" ] && port_open "$sway"; then
+    warn "opencode service is on :$sway but must be :$OC_PORT — re-binding it"
+    opencode service restart >/dev/null 2>&1 || true
+    wait_port "$OC_PORT" 60 && { ok "opencode up on $OC_PORT"; return; }
+  fi
+
   info "starting opencode on 127.0.0.1:$OC_PORT"
   local help args=(serve)
   help="$(opencode serve --help 2>&1 || true)"
@@ -346,7 +385,14 @@ start_opencode() {
     nohup opencode "${args[@]}" </dev/null >"$LOGS/opencode.log" 2>&1 &
   local pid=$!
   echo "$pid" > "$CONF/opencode.pid"
-  wait_port "$OC_PORT" 120 "$pid" || { tail -n 20 "$LOGS/opencode.log"; die "opencode did not come up"; }
+  if ! wait_port "$OC_PORT" 120 "$pid"; then
+    tail -n 20 "$LOGS/opencode.log"
+    sway="$(oc_service_port)"
+    if [ -n "$sway" ] && [ "$sway" != "$OC_PORT" ]; then
+      die "opencode did not come up on $OC_PORT — its service is on :$sway (fix: ocphone restart)"
+    fi
+    die "opencode did not come up"
+  fi
   ok "opencode up"
 }
 
@@ -412,6 +458,40 @@ cmd_update() {
   info "run 'ocphone boot' if the boot hook format changed"
 }
 
+# Install the global AGENTS.md the agent reads on every session. Kept in this
+# repo so it is reviewable and diffable; the phone fetches it like `update` does.
+# A file we did not write is backed up, never silently replaced.
+cmd_agents() {
+  need_termux
+  local repo="${OCPHONE_REPO:-BuffMcBigHuge/opencode-android}"
+  local url="${OCPHONE_AGENTS_URL:-https://raw.githubusercontent.com/$repo/main/docs/AGENTS.android.md}"
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  local dst="$dir/AGENTS.md"
+  local tmp="$CONF/AGENTS.md.new"
+  mkdir -p "$CONF"
+
+  if [ "${1:-}" = "--print" ]; then
+    curl -fsSL --connect-timeout 10 --max-time 60 "$url" || die "could not fetch $url"
+    return
+  fi
+
+  command -v curl >/dev/null 2>&1 || die "curl missing"
+  info "fetching the Android AGENTS.md"
+  curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o "$tmp" || die "download failed"
+  grep -qs 'managed by ocphone' "$tmp" || die "downloaded file does not look like the ocphone AGENTS.md"
+
+  mkdir -p "$dir"
+  if [ -f "$dst" ] && ! grep -qs 'managed by ocphone' "$dst"; then
+    local bak="$dst.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$dst" "$bak" || die "could not back up $dst"
+    warn "existing $dst backed up to $bak"
+  fi
+  install -m 644 "$tmp" "$dst" || die "could not write $dst"
+  rm -f "$tmp"
+  ok "AGENTS.md installed at $dst ($(wc -l < "$dst" | tr -d ' ') lines)"
+  info "OpenCode picks it up live — no restart. /reload forces a full reload."
+}
+
 cmd_lan() {
   need_termux; load_env
   case "${1:-on}" in
@@ -471,7 +551,17 @@ cmd_stop() {
 
 cmd_status() {
   need_termux; load_env
-  port_open "$OC_PORT"  && ok  "opencode    on $OC_PORT"  || err "opencode    down"
+  local sway=""
+  if port_open "$OC_PORT"; then
+    ok "opencode    on $OC_PORT"
+  else
+    sway="$(oc_service_port)"
+    err "opencode    down on $OC_PORT"
+    if [ -n "$sway" ] && port_open "$sway"; then
+      warn "            its service is alive on :$sway — OpenChamber cannot see it"
+      warn "            fix: ocphone restart   (re-pins the service to $OC_PORT)"
+    fi
+  fi
   port_open "$OCH_PORT" && ok  "openchamber on $OCH_PORT" || err "openchamber down"
   if rish_ok; then
     ok "Shizuku shell available (uid 2000)"
@@ -515,7 +605,7 @@ cmd_install() {
 }
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-install}" in
@@ -528,6 +618,7 @@ case "${1:-install}" in
   boot)      install_self; install_boot ;;
   sh)        shift; cmd_sh "$@" ;;
   lan)       install_self; cmd_lan "${2:-on}" ;;
+  agents)    cmd_agents "${2:-}" ;;
   update)    cmd_update ;;
   survive)   install_self; cmd_survive ;;
   adb)       install_self; cmd_survive ;;

@@ -251,7 +251,61 @@ curl -i -X OPTIONS http://127.0.0.1:3000/api/config/settings \
 
 ---
 
-## Diagnostic toolkit
+## 10. `opencode` is running but `:4096` is closed — the service drifted
+
+**Symptom** — OpenChamber says OpenCode is down, `ocphone status` agrees, but the
+process is plainly alive:
+
+```
+  PID  PPID     ELAPSED NAME
+ 2330     1       09:35 opencode
+$ cat /proc/2330/cmdline | tr '\0' ' '
+opencode serve --service
+```
+
+**Cause** — in v2 the HTTP port does not belong to the process `opencode serve`
+starts. It belongs to the shared background **service**, which persists
+`hostname`, `port` and `password` in `~/.config/opencode/service.json` and
+rebinds from that file every time it restarts itself.
+
+A self-restart triggered by a plain CLI call (`opencode mcp add`, `opencode mcp
+list`) inherits none of `ocphone start`'s arguments or environment. It comes back
+on a **fresh ephemeral port** with a **fresh random password**, writes both into
+`service.json`, and every later restart honours them. OpenChamber is still told
+`OPENCODE_HOST=http://127.0.0.1:4096`, so it goes dark while OpenCode is healthy.
+
+**Confirm** — read the listening sockets, not the process list:
+
+```sh
+cat /proc/net/tcp | awk 'NR>1 && $4=="0A" {split($2,a,":"); print strtonum("0x" a[2])}'
+opencode service status          # what port it thinks it is on
+```
+
+OpenCode's UI answers on whichever port that prints:
+
+```sh
+curl -s http://127.0.0.1:52031/ | head -3   # <!doctype html> … opencode v2
+```
+
+**Fix** — pin all three, then restart:
+
+```sh
+opencode service set hostname 127.0.0.1
+opencode service set port 4096
+. ~/.config/ocphone/env
+opencode service set password "$OC_PASSWORD"
+opencode service restart
+```
+
+**Permanent** — `ocphone start` now pins hostname/port/password before launching,
+notices a service answering on the wrong port and re-binds it, and `ocphone
+status` / `ocphone-doctor` name the drift instead of a bare "down".
+
+> The general lesson, which cost a reboot to learn the first time: when a process
+> is alive but its port is closed, the process list is the wrong instrument.
+> `/proc/net/tcp` and the service's own `status` are the instruments.
+
+---
 
 You do not need to be at the phone. With one adb connection:
 
